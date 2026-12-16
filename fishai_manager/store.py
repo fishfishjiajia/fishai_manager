@@ -36,7 +36,11 @@ def default_claude_dir():
 
 
 def default_data_dir():
-    return Path.home() / ".claude-manager"
+    new_dir = Path.home() / ".fishai-manager"
+    legacy_dir = Path.home() / ".claude-manager"
+    if not new_dir.exists() and legacy_dir.exists():
+        return legacy_dir
+    return new_dir
 
 
 def sanitize_path(path):
@@ -148,6 +152,11 @@ def _within(base, target):
 
 
 class Store:
+    source = "claude"
+    source_label = "Claude Code"
+    assistant_name = "Claude"
+    cli_name = "claude"
+
     def __init__(self, claude_dir=None, data_dir=None):
         self.root = Path(claude_dir or default_claude_dir()).expanduser().resolve()
         self.data_dir = Path(data_dir or default_data_dir()).expanduser().resolve()
@@ -630,14 +639,21 @@ class Store:
     def list_files(self):
         files = []
 
-        def add(p, group, deletable=True):
+        def add(p, group, deletable=True, creatable=False):
+            name = (p.parent.name + "/SKILL.md") if p.name == "SKILL.md" else p.name
             if p.is_file():
                 st = p.stat()
                 files.append({"path": p.relative_to(self.root).as_posix(), "group": group,
-                              "name": p.name, "size": st.st_size,
-                              "mtime": _iso_from_mtime(st.st_mtime), "deletable": deletable})
+                              "name": name, "size": st.st_size,
+                              "mtime": _iso_from_mtime(st.st_mtime), "deletable": deletable,
+                              "exists": True})
+            elif creatable:
+                files.append({"path": p.relative_to(self.root).as_posix(), "group": group,
+                              "name": name, "size": 0, "mtime": None,
+                              "deletable": False, "exists": False})
 
-        for name in ("CLAUDE.md", "settings.json", "settings.local.json", "keybindings.json"):
+        add(self.root / "CLAUDE.md", "全局配置", deletable=False, creatable=True)
+        for name in ("settings.json", "settings.local.json", "keybindings.json"):
             add(self.root / name, "全局配置", deletable=False)
         for sub, group in (("agents", "Agents"), ("commands", "Commands"),
                            ("output-styles", "Output Styles")):
@@ -668,7 +684,7 @@ class Store:
     def read_file(self, rel):
         path, meta = self._allowed_file(rel)
         meta = dict(meta)
-        meta["content"] = path.read_bytes().decode("utf-8", "replace")
+        meta["content"] = path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
         return meta
 
     def write_file(self, rel, content):
@@ -680,6 +696,7 @@ class Store:
                 json.loads(content)
             except ValueError as exc:
                 raise StoreError("JSON 格式错误: %s" % exc)
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".cm-tmp")
         tmp.write_bytes(content.encode("utf-8"))
         os.replace(str(tmp), str(path))

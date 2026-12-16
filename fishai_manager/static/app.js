@@ -1,4 +1,4 @@
-/* Claude Manager front end (vanilla JS, no build step). */
+/* FishAI Manager front end (vanilla JS, no build step). */
 (function () {
   'use strict';
 
@@ -52,20 +52,26 @@
     if (method === 'POST') {
       opts.headers['Content-Type'] = 'application/json';
       opts.headers['X-CM-Token'] = TOKEN;
-      opts.body = JSON.stringify(body || {});
+      const payload = Object.assign({}, body || {});
+      if (state.source && !payload.source) payload.source = state.source;
+      opts.body = JSON.stringify(payload);
     }
     let res;
     try {
       res = await fetch(path, opts);
     } catch (e) {
-      throw new Error('无法连接 Claude Manager 服务，它可能已经停止运行');
+      throw new Error('无法连接服务，它可能已经停止运行');
     }
     let data = null;
     try { data = await res.json(); } catch (e) { /* non-JSON */ }
     if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
     return data;
   }
-  const get = (path, params) => request('GET', path + qs(params));
+  const get = (path, params) => {
+    const p = Object.assign({}, params || {});
+    if (state.source && !('source' in p)) p.source = state.source;
+    return request('GET', path + qs(p));
+  };
   const post = (path, body) => request('POST', path, body);
 
   function fmtSize(n) {
@@ -74,6 +80,12 @@
     let i = 0;
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
     return (i ? n.toFixed(n < 10 ? 1 : 0) : n) + ' ' + units[i];
+  }
+  function fmtNum(n) {
+    if (n == null) return '';
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+    return String(n);
   }
   const pad = n => String(n).padStart(2, '0');
   function fmtTime(iso) {
@@ -177,6 +189,7 @@
   // ================================================================ state
 
   const state = {
+    source: localStorage.getItem('cm-source') || null,
     overview: null,
     sessions: [],
     sessionsKey: null,
@@ -187,6 +200,10 @@
       JSON.parse(localStorage.getItem('cm-view') || '{}')),
     fileDirty: false,
   };
+  const isAgy = () => (state.overview && state.overview.source === 'agy') || state.source === 'agy';
+  const assistantName = () => (state.overview && state.overview.assistant_name) || (isAgy() ? 'AGY' : 'Claude');
+  const cliName = () => (state.overview && state.overview.cli_name) || (isAgy() ? 'agy' : 'claude');
+  const sourceLabel = () => (state.overview && state.overview.source_label) || (isAgy() ? 'Antigravity (AGY)' : 'Claude Code');
   const skey = s => s.project + '/' + s.id;
   const projectInfo = name => (state.overview && state.overview.projects.find(p => p.name === name)) || null;
   const projectPath = name => { const p = projectInfo(name); return p ? p.path : name; };
@@ -194,10 +211,73 @@
     `#/session/${encodeURIComponent(s.project)}/${encodeURIComponent(s.id)}` + qs(params);
   const knownTags = () => [...new Set(state.sessions.map(s => s.tag).filter(Boolean))].sort();
 
+  function renderSourceSwitch() {
+    const box = $('#source-switch');
+    const ov = state.overview;
+    if (!box || !ov || !ov.sources || ov.sources.length <= 1) {
+      if (box) fill(box);
+      return;
+    }
+    fill(box, ov.sources.map(src => h('button', {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(src.id === ov.source),
+      class: 'source-btn' + (src.id === ov.source ? ' active' : ''),
+      title: src.root + (src.exists ? '' : '（目录不存在）'),
+      onclick: () => switchSource(src.id),
+    }, src.id === 'agy' ? 'AGY' : src.label, !src.exists && h('span', { class: 'miss' }, '·未找到'))));
+  }
+
+  async function switchSource(nextId) {
+    if (!nextId || (state.overview && state.overview.source === nextId)) return;
+    if (state.fileDirty) {
+      if (!confirm('当前文件有未保存的修改，确定切换数据源？')) return;
+      state.fileDirty = false;
+    }
+    state.source = nextId;
+    localStorage.setItem('cm-source', nextId);
+    state.selected.clear();
+    state.sessions = [];
+    state.sessionsKey = null;
+    try {
+      await loadOverview();
+      if (!state.overview.exists) toast(`${sourceLabel()} 目录不存在：${state.overview.root_dir || state.overview.claude_dir}`, 'error');
+      const r = parseRoute();
+      if (r.name === 'session' || (r.name === 'sessions' && r.project) || r.name === 'files') {
+        const target = r.name === 'files' ? '#/files' : '#/sessions';
+        if (location.hash === target) router();
+        else location.hash = target;
+      } else if (r.name === 'search' && r.params.project) {
+        location.hash = '#/search' + qs({ q: r.params.q, deep: r.params.deep });
+      } else {
+        router();
+      }
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
   async function loadOverview() {
-    state.overview = await get('/api/overview');
-    $('#claude-dir').textContent = state.overview.claude_dir;
-    $('#claude-dir').title = '.claude 目录: ' + state.overview.claude_dir;
+    let ov;
+    try {
+      ov = await get('/api/overview');
+    } catch (e) {
+      if (state.source) {
+        state.source = null;
+        localStorage.removeItem('cm-source');
+        ov = await get('/api/overview');
+      } else {
+        throw e;
+      }
+    }
+    state.overview = ov;
+    state.source = ov.source || 'claude';
+    document.body.dataset.source = state.source;
+    document.title = `FishAI Manager · ${sourceLabel()}`;
+    const dir = ov.root_dir || ov.claude_dir;
+    $('#data-dir').textContent = dir;
+    $('#data-dir').title = `${sourceLabel()} 目录: ${dir}`;
+    renderSourceSwitch();
     renderSidebar();
   }
 
@@ -260,10 +340,12 @@
   // ================================================================ session actions
 
   async function doRename(s, after) {
+    const hint = isAgy()
+      ? '将更新 annotations/<id>.pbtxt 中的 title 字段，与 Antigravity (agy) 兼容。'
+      : '以 custom-title 记录追加到会话文件，与 CLI 的 /rename 相同，claude --resume 列表中可见。';
     const title = await promptModal('重命名会话', {
       value: s.custom_title || s.title, maxlength: 200,
-      hint: '以 custom-title 记录追加到会话文件，与 CLI 的 /rename 相同，claude --resume 列表中可见。' +
-        (s.running ? '\n⚠ 该会话正在运行，CLI 之后可能写回它自己的标题。' : ''),
+      hint: hint + (s.running ? '\n⚠ 该会话正在运行，CLI 之后可能写回它自己的标题。' : ''),
     });
     if (title == null) return;
     try {
@@ -276,8 +358,11 @@
   async function doTag(items, after) {
     const current = items.length === 1 ? items[0].tag || '' : '';
     const tag = await promptModal(items.length > 1 ? `为 ${items.length} 个会话设置标签` : '设置标签', {
-      value: current, placeholder: '留空表示清除标签', suggestions: knownTags(), maxlength: 60,
-      hint: '标签以 tag 记录追加到会话文件，与 CLI 兼容。可用于在列表中按标签筛选。',
+      value: current, placeholder: isAgy() ? '多个标签可用逗号分隔，留空清除' : '留空表示清除标签',
+      suggestions: knownTags(), maxlength: 60,
+      hint: isAgy()
+        ? '标签写入 annotations/<id>.pbtxt 的 tags 字段，可用于在列表中按标签筛选。'
+        : '标签以 tag 记录追加到会话文件，与 CLI 兼容。可用于在列表中按标签筛选。',
     });
     if (tag == null) return;
     try {
@@ -292,8 +377,11 @@
   async function doDelete(items, after) {
     const running = items.filter(s => s.running);
     const perm = h('input', { type: 'checkbox' });
+    const relatedDesc = isAgy()
+      ? 'conversations/*.db、brain/<id>、annotations、presence 等'
+      : '子代理记录、工具输出、文件历史快照、session-env 等';
     const body = [
-      h('div', null, `以下 ${items.length} 个会话将连同关联数据（子代理记录、工具输出、文件历史快照、session-env 等）一起移到回收站，可随时恢复：`),
+      h('div', null, `以下 ${items.length} 个会话将连同关联数据（${relatedDesc}）一起移到回收站，可随时恢复：`),
       h('ul', { class: 'items' }, items.slice(0, 60).map(s => h('li', null, s.title || s.id,
         h('span', { class: 'muted small' }, '  ' + fmtSize(s.size)))),
       items.length > 60 && h('li', { class: 'muted' }, `…以及另外 ${items.length - 60} 个`)),
@@ -317,19 +405,44 @@
   }
 
   function showResume(s) {
+    const cli = cliName();
     const rows = (s.resume || []).map(c => h('div', { class: 'cmd-row' },
       h('span', { class: 'muted small', style: { width: '80px' } }, c.label),
       h('code', null, c.command),
       h('button', { class: 'btn small', onclick: () => copyText(c.command) }, '复制')));
-    const plain = 'claude --resume ' + s.id;
-    rows.push(h('div', { class: 'cmd-row' }, h('span', { class: 'muted small', style: { width: '80px' } }, '已在目录中'),
-      h('code', null, plain), h('button', { class: 'btn small', onclick: () => copyText(plain) }, '复制')));
+    const plain = `${cli} --resume ${s.id}`;
+    if (!rows.some(r => r.querySelector('code').textContent === plain)) {
+      rows.push(h('div', { class: 'cmd-row' }, h('span', { class: 'muted small', style: { width: '80px' } }, '已在目录中'),
+        h('code', null, plain), h('button', { class: 'btn small', onclick: () => copyText(plain) }, '复制')));
+    }
+    const runningInfo = s.running
+      ? (s.running.pid ? ` (pid ${s.running.pid})` : (s.running.status ? ` (${s.running.status})` : ''))
+      : '';
     return modal({ title: '在终端中恢复此会话', wide: true, body: [
       h('div', { class: 'muted small', style: { marginBottom: '6px' } },
-        'Claude Code 按工作目录查找会话，请在会话原来的目录中执行：'), rows,
+        isAgy() ? '在终端中执行以下命令恢复 Antigravity (agy) 会话：' : 'Claude Code 按工作目录查找会话，请在会话原来的目录中执行：'),
+      rows,
       s.running && h('div', { class: 'info-box warn', style: { marginTop: '10px' } },
-        '该会话正在另一个 Claude 进程中运行 (pid ' + s.running.pid + ')。'),
+        `该会话正在另一个 ${sourceLabel()} 进程中运行${runningInfo}。`),
     ], buttons: [{ label: '关闭', value: null }] });
+  }
+
+  async function showArtifact(s, name) {
+    try {
+      const data = await get('/api/artifact', { project: s.project, id: s.id, name });
+      const dl = '/api/artifact' + qs({ source: state.source, project: s.project, id: s.id, name, download: '1' });
+      const isMd = name.toLowerCase().endsWith('.md');
+      await modal({
+        title: 'Artifact · ' + name,
+        wide: true,
+        body: isMd ? h('div', { class: 'md', html: Markdown.render(data.content) }) : h('pre', { class: 'out' }, data.content),
+        buttons: [
+          { label: '复制内容', value: () => { copyText(data.content); return null; } },
+          { label: '下载原文件', value: () => { window.open(dl, '_blank'); return null; } },
+          { label: '关闭', class: 'primary', value: null },
+        ],
+      });
+    } catch (e) { toast(e.message, 'error'); }
   }
 
   async function showRaw(ctx, uuid) {
@@ -465,7 +578,7 @@
           h('td', null,
             h('a', { class: 's-title', href: sessionHref(s) }, s.title || '(无内容)'),
             s.tag && h('span', { class: 'chip' }, '#' + s.tag),
-            s.running && h('span', { class: 'chip run', title: 'pid ' + s.running.pid }, '运行中'),
+            s.running && h('span', { class: 'chip run', title: s.running.pid ? ('pid ' + s.running.pid) : (s.running.status || '运行中') }, '运行中'),
             s.prompts === 0 && h('span', { class: 'chip gray' }, '空会话'),
             s.subagents > 0 && h('span', { class: 'chip gray', title: '子代理数' }, s.subagents + ' 子代理'),
             showPrompt && h('div', { class: 's-sub' }, s.first_prompt),
@@ -499,24 +612,30 @@
     const subByTool = {};
     s.subagent_list.forEach(a => { if (a.tool_use_id) subByTool[a.tool_use_id] = a; });
     const ctx = { project: s.project, id: s.id, agent, subByTool,
+      subagents: s.subagent_list || [],
       agentHref: id => sessionHref(s, { agent: id }) };
     const reload = () => router();
     const afterDelete = () => { location.hash = '#/sessions/' + encodeURIComponent(s.project); };
-    const exportHref = fmt => '/api/export' + qs({ project: s.project, id: s.id, agent, format: fmt });
+    const exportHref = fmt => '/api/export' + qs({ source: state.source, project: s.project, id: s.id, agent, format: fmt });
     const relatedSize = s.related.reduce((a, x) => a + x.size, 0);
+    const canDownloadJsonl = s.has_transcript !== false;
 
     const actions = agent ? [
       h('a', { class: 'btn', href: exportHref('md'), download: '' }, '导出 Markdown'),
-      h('a', { class: 'btn', href: exportHref('jsonl'), download: '' }, '下载 JSONL'),
+      canDownloadJsonl && h('a', { class: 'btn', href: exportHref('jsonl'), download: '' }, '下载 JSONL'),
     ] : [
       h('button', { class: 'btn', onclick: () => doRename(s, reload) }, '重命名'),
       h('button', { class: 'btn', onclick: () => doTag([s], reload) }, '标签'),
       h('button', { class: 'btn primary', onclick: () => showResume(s) }, '恢复会话'),
       h('a', { class: 'btn', href: exportHref('md'), download: '' }, '导出 Markdown'),
-      h('a', { class: 'btn', href: exportHref('jsonl'), download: '' }, '下载 JSONL'),
+      canDownloadJsonl && h('a', { class: 'btn', href: exportHref('jsonl'), download: '' }, '下载 JSONL'),
       h('button', { class: 'btn danger', onclick: () => doDelete([s], afterDelete) }, '删除'),
     ];
     const kv = (k, v) => v || v === 0 ? h('div', null, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v)) : null;
+    const hasTokens = (s.input_tokens || 0) + (s.cache_read_tokens || 0) + (s.output_tokens || 0) > 0;
+    const tokenSummary = hasTokens
+      ? `输入 ${fmtNum(s.input_tokens)} · 缓存 ${fmtNum(s.cache_read_tokens)} · 输出 ${fmtNum(s.output_tokens)}`
+      : null;
     const meta = h('div', { class: 'meta-grid' },
       kv('会话 ID', h('span', { class: 'mono small' }, s.id)),
       kv('工作目录', s.cwd || projectPath(s.project)),
@@ -525,6 +644,7 @@
       kv('最后更新', fmtTime(s.updated) + '（' + relTime(s.updated) + '）'),
       kv('提问 / 消息 / 工具调用', `${s.prompts} / ${s.messages} / ${s.tool_calls}`),
       kv('模型', (s.models || []).join(', ')),
+      kv('Token 统计', tokenSummary),
       kv('费用 (cost-state)', s.cost != null ? '$' + s.cost.toFixed(2) : null),
       kv('会话文件 / 总占用(含关联数据)', `${fmtSize(s.size)} / ${fmtSize(relatedSize)}`),
       kv('压缩次数', s.compactions || null),
@@ -535,6 +655,13 @@
       h('div', { class: 'sub-list', style: { marginTop: '8px' } }, s.subagent_list.map(a =>
         h('a', { href: ctx.agentHref(a.id) }, (a.description || a.id) + '  ',
           h('span', { class: 'muted small' }, (a.agent_type || '') + ' · ' + fmtSize(a.size)))))) : null;
+
+    const artPanel = !agent && s.artifacts && s.artifacts.length ? h('details', { class: 'panel' },
+      h('summary', { style: { cursor: 'pointer' } }, h('b', null, `Artifacts（${s.artifacts.length}）`)),
+      h('div', { class: 'sub-list', style: { marginTop: '8px' } }, s.artifacts.map(a =>
+        h('div', { class: 'artifact-row' },
+          h('button', { class: 'link grow', style: { textAlign: 'left', fontSize: '13px' }, onclick: () => showArtifact(s, a.name) }, a.name),
+          h('span', { class: 'muted small nowrap' }, fmtSize(a.size)))))) : null;
 
     const conv = h('div', { class: 'conv' });
     const applyView = () => {
@@ -559,11 +686,12 @@
         h('div', { class: 'grow' },
           h('h1', null, agent ? '子代理：' + ((sub && sub.description) || agent) : (s.title || '(无内容)'),
             !agent && s.tag && h('span', { class: 'chip' }, '#' + s.tag),
-            s.running && h('span', { class: 'chip run' }, '运行中 · pid ' + s.running.pid)),
+            s.running && h('span', { class: 'chip run' }, s.running.pid ? ('运行中 · pid ' + s.running.pid) : '运行中')),
           s.custom_title && s.ai_title && !agent && h('div', { class: 'sub' }, 'AI 标题：' + s.ai_title)),
         h('div', { class: 'actions' }, actions)),
       agent ? null : meta,
       subPanel,
+      artPanel,
       h('div', { class: 'view-opts' },
         toggle('thinking', '思考过程'), toggle('tools', '工具调用'), toggle('meta', '元信息/系统消息'),
         h('button', { class: 'link', onclick: () => expandAll(true) }, '展开全部'),
@@ -646,7 +774,7 @@
       if (m.blocks.some(b => b.t !== 'tool' && b.t !== 'thinking')) cls.push('x-text');
       if (prev && prev.kind === 'assistant') cls.push('cont');
     }
-    const who = { user: '用户', assistant: 'Claude', summary: '压缩摘要', system: '本地命令' }[m.kind] || m.kind;
+    const who = { user: '用户', assistant: assistantName(), summary: '压缩摘要', system: '本地命令' }[m.kind] || m.kind;
     const head = h('div', { class: 'msg-head' },
       h('span', { class: 'who' }, who + (m.meta ? '（元信息）' : '') + (m.sidechain ? '（侧链）' : '')),
       isA && m.model && h('span', null, m.model),
@@ -681,7 +809,8 @@
     const r = b.result;
     const stat = !r ? h('span', { class: 'tstat none', title: '没有对应的结果' }, '…')
       : r.error ? h('span', { class: 'tstat bad' }, '✗ 出错') : h('span', { class: 'tstat ok' }, '✓');
-    const sub = ctx.subByTool[b.id];
+    const sub = ctx.subByTool[b.id] ||
+      (r && r.text && (ctx.subagents || []).find(a => r.text.includes(a.id)));
     return h('details', { class: 'tool', 'data-ruuid': r && r.uuid },
       h('summary', null, h('span', { class: 'tname' }, b.name), h('span', { class: 'tsum' }, b.summary), stat),
       h('div', { class: 'tbody' },
@@ -733,7 +862,7 @@
     const data = await get('/api/search', { q, project, deep: deep ? '1' : '' });
     if (stale(seq)) return;
     if (!data.results.length) { fill(results, h('div', { class: 'empty' }, '没有找到匹配的会话')); return; }
-    const roles = { user: '用户', assistant: 'Claude', thinking: '思考', tool: '工具' };
+    const roles = { user: '用户', assistant: assistantName(), thinking: '思考', tool: '工具' };
     fill(results,
       h('div', { class: 'muted small', style: { marginBottom: '10px' } },
         `${data.results.length} 个会话匹配` + (data.truncated ? '（结果过多，只显示前 100 个）' : '')),
@@ -761,12 +890,14 @@
     const list = h('div', { class: 'file-list' }, Object.entries(groups).map(([g, fs]) => [
       h('div', { class: 'group' }, g),
       fs.map(f => h('a', { class: 'nav-item' + (f.path === path ? ' active' : ''), href: '#/files' + qs({ path: f.path }), title: f.path },
-        h('span', { class: 'label' }, f.name), h('span', { class: 'count' }, fmtSize(f.size)))),
+        h('span', { class: 'label' }, f.name), h('span', { class: 'count' }, f.exists === false ? '未创建' : fmtSize(f.size)))),
     ]));
     const editor = h('div', { class: 'editor' });
     fill(main,
       h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', null, '配置与记忆'),
-        h('div', { class: 'sub' }, '直接编辑 .claude 目录中的 CLAUDE.md、settings.json、项目记忆（memory）等文件'))),
+        h('div', { class: 'sub' }, isAgy()
+          ? '直接编辑 AGY 目录中的 GEMINI.md、settings.json、mcp_config.json、规则与 Skills 等文件'
+          : '直接编辑 .claude 目录中的 CLAUDE.md、settings.json、项目记忆（memory）等文件'))),
       files.length ? h('div', { class: 'files' }, list, editor) : h('div', { class: 'empty' }, '没有可编辑的文件'));
     if (!path) return;
     fill(editor, h('div', { class: 'loading' }, '加载中…'));
@@ -774,7 +905,10 @@
     if (stale(seq)) return;
     let original = file.content;
     const dirty = h('span', { class: 'dirty' });
-    const ta = h('textarea', { spellcheck: 'false' });
+    const ta = h('textarea', {
+      spellcheck: 'false',
+      placeholder: file.exists === false ? '文件尚未创建，输入内容并按 Ctrl+S 保存即可自动创建…' : null,
+    });
     ta.value = file.content;
     const setDirty = () => {
       state.fileDirty = ta.value !== original;
@@ -782,10 +916,12 @@
     };
     const save = async () => {
       try {
+        const wasNew = file.exists === false;
         await post('/api/file/save', { path, content: ta.value });
         original = ta.value;
         setDirty();
-        toast('已保存');
+        toast(wasNew ? '已创建并保存' : '已保存');
+        if (wasNew) router();
       } catch (e) { toast(e.message, 'error'); }
     };
     ta.addEventListener('input', setDirty);
@@ -808,7 +944,7 @@
     } }, '删除');
     fill(editor,
       h('div', { class: 'bar' }, h('span', { class: 'path' }, path), dirty,
-        h('span', { class: 'muted small' }, '修改于 ' + fmtTime(file.mtime)),
+        h('span', { class: 'muted small' }, file.mtime ? ('修改于 ' + fmtTime(file.mtime)) : '尚未创建，保存后自动生成'),
         del, h('button', { class: 'btn primary', onclick: save }, '保存 (Ctrl+S)')),
       path.endsWith('.json') && h('div', { class: 'muted small' }, '保存前会校验 JSON 格式。注意：此文件可能包含 API 密钥等敏感信息。'),
       ta);
@@ -838,20 +974,27 @@
       } catch (e) { toast(e.message, 'error'); }
     };
 
+    const infoBanner = isAgy()
+      ? h('div', { class: 'info-box' },
+        '提示：Antigravity CLI 支持使用 ', h('code', null, 'agy conversations compact'),
+        ' 压缩空闲会话以释放磁盘空间（会保留 .db.bak 备份，可在下方孤立数据中清理），或使用 ',
+        h('code', null, 'agy conversations clean'), ' 按时间/体积批量清理。')
+      : h('div', { class: 'info-box' + (period == null || period < 60 ? ' warn' : '') },
+        period == null
+          ? ['Claude Code 默认会在启动时自动删除 30 天未活动的会话记录（settings.json 中的 cleanupPeriodDays 未设置）。如需长期保留，可在 ',
+            h('a', { href: '#/files?path=settings.json' }, '配置与记忆'), ' 中添加 "cleanupPeriodDays": 3650。']
+          : `settings.json 中 cleanupPeriodDays = ${period}：Claude Code 会自动删除 ${period} 天未活动的会话记录。`);
+
     fill(main,
       h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', null, '存储与清理'),
-        h('div', { class: 'sub' }, state.overview.claude_dir))),
+        h('div', { class: 'sub' }, state.overview.root_dir || state.overview.claude_dir))),
       h('div', { class: 'panel' }, h('div', { class: 'kv' },
-        stat(fmtSize(rep.total), '.claude 总大小'),
+        stat(fmtSize(rep.total), `${sourceLabel()} 目录总大小`),
         stat(sessions.length, '会话总数', '#/sessions'),
         stat(empties.length, '空会话（无提问）', empties.length ? '#/sessions?filter=empty' : null),
         stat(old30.length, '30 天以上未更新', old30.length ? '#/sessions?age=30' : null),
         stat(fmtSize(rep.trash_size), `回收站（${rep.trash_count} 项）`, '#/trash'))),
-      h('div', { class: 'info-box' + (period == null || period < 60 ? ' warn' : '') },
-        period == null
-          ? ['Claude Code 默认会在启动时自动删除 30 天未活动的会话记录（settings.json 中的 cleanupPeriodDays 未设置）。如需长期保留，可在 ',
-            h('a', { href: '#/files?path=settings.json' }, '配置与记忆'), ' 中添加 "cleanupPeriodDays": 3650。']
-          : `settings.json 中 cleanupPeriodDays = ${period}：Claude Code 会自动删除 ${period} 天未活动的会话记录。`),
+      infoBanner,
       h('div', { class: 'panel' }, h('h3', null, '空间占用'),
         rep.usage.map(u => h('div', { class: 'bar-row' },
           h('span', { class: 'name', title: u.name }, u.name + (u.dir ? '/' : '')),
@@ -862,7 +1005,9 @@
           h('h3', { style: { margin: 0 } }, `孤立数据（${rep.orphans.length} 项，${fmtSize(rep.orphan_size)}）`),
           rep.orphans.length ? h('button', { class: 'btn', onclick: cleanOrphans }, '全部移到回收站') : null),
         h('div', { class: 'muted small', style: { margin: '6px 0' } },
-          '会话文件已不存在、但仍残留的 file-history / session-env / 子代理目录等。最近 1 小时内修改过的不会列出。'),
+          isAgy()
+            ? '会话已不存在、但仍残留的 annotations / presence / 空 brain 目录，以及 compact 生成的 .db.bak 备份。最近 1 小时内修改过的不会列出。'
+            : '会话文件已不存在、但仍残留的 file-history / session-env / 子代理目录等。最近 1 小时内修改过的不会列出。'),
         rep.orphans.length ? h('table', { class: 'table', style: { marginTop: '8px' } },
           h('tbody', null, rep.orphans.map(o => h('tr', null,
             h('td', { class: 'mono small' }, o.rel), h('td', { class: 'small muted' }, o.reason),
@@ -909,7 +1054,7 @@
           h('td', null,
             h('div', { class: 's-title' }, e.label),
             e.info && e.info.cwd && h('div', { class: 's-sub' }, e.info.cwd),
-            e.foreign && h('span', { class: 'chip warn' }, '来自其他 .claude 目录'),
+            e.foreign && h('span', { class: 'chip warn' }, '来自其他数据目录'),
             h('details', { class: 'small muted' }, h('summary', { style: { cursor: 'pointer' } }, `${e.items.length} 个文件/目录`),
               e.items.map(i => h('div', { class: 'mono' }, i.orig + '  (' + fmtSize(i.size) + ')')))),
           h('td', { class: 'num small' }, fmtSize(e.size)),
@@ -961,7 +1106,7 @@
       fill(main, h('div', { class: 'empty' }, '无法加载：' + e.message));
       return;
     }
-    if (!state.overview.exists) toast('.claude 目录不存在：' + state.overview.claude_dir, 'error');
+    if (!state.overview.exists) toast(`${sourceLabel()} 目录不存在：${state.overview.root_dir || state.overview.claude_dir}`, 'error');
     if (!location.hash || location.hash === '#') location.hash = '#/sessions';
     else router();
   })();

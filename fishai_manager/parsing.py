@@ -378,8 +378,9 @@ def find_record(path, uuid):
 
 # --------------------------------------------------------------------------- export / search
 
-def to_markdown(title, meta, messages, include_thinking=False, include_tools=True):
-    lines = ["# " + (title or "Claude 会话"), ""]
+def to_markdown(title, meta, messages, include_thinking=False, include_tools=True,
+                assistant_name="Claude"):
+    lines = ["# " + (title or (assistant_name + " 会话")), ""]
     for key, val in meta:
         if val:
             lines.append("- **%s**: %s" % (key, val))
@@ -391,7 +392,7 @@ def to_markdown(title, meta, messages, include_thinking=False, include_tools=Tru
         if kind in ("divider", "note"):
             lines += ["---", "*%s*" % m["text"], ""]
             continue
-        head = {"user": "## 用户", "assistant": "## Claude", "summary": "## 压缩摘要",
+        head = {"user": "## 用户", "assistant": "## " + assistant_name, "summary": "## 压缩摘要",
                 "system": "## 命令"}.get(kind, "## " + kind)
         if m.get("ts"):
             head += "  <sub>%s</sub>" % m["ts"]

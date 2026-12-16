@@ -4,18 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="cm-token" content="__CM_TOKEN__">
-<title>Claude Manager</title>
+<title>FishAI Manager</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d97757'/%3E%3Cpath d='M9 11h14M9 16h14M9 21h9' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="#/sessions"><span class="logo"></span>Claude Manager</a>
+  <a class="brand" href="#/sessions"><span class="logo"></span>FishAI Manager</a>
+  <div class="source-switch" id="source-switch" role="tablist" aria-label="数据源"></div>
   <form class="top-search" id="top-search">
     <input type="search" id="top-search-input" placeholder="全文搜索所有会话… (按 / 聚焦)" autocomplete="off">
   </form>
-  <span class="claude-dir" id="claude-dir" title=".claude 目录"></span>
-  <button class="btn ghost" id="refresh-btn" title="重新扫描 .claude 目录">刷新</button>
+  <span class="data-dir" id="data-dir" title="数据目录"></span>
+  <button class="btn ghost" id="refresh-btn" title="重新扫描数据目录">刷新</button>
 </header>
 <div class="layout">
   <nav class="sidebar" id="sidebar"></nav>

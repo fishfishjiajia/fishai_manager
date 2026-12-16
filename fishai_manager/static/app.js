@@ -303,7 +303,7 @@
     $('#top-search-input').value = r.name === 'search' ? (r.params.q || '') : '';
     main.scrollTop = 0;
     const views = { sessions: viewSessions, session: viewSession, search: viewSearch,
-      files: viewFiles, storage: viewStorage, trash: viewTrash };
+      files: viewFiles, mcp: viewMcp, skills: viewSkills, storage: viewStorage, trash: viewTrash };
     const view = views[r.name];
     if (!view) { location.hash = '#/sessions'; return; }
     try {
@@ -328,6 +328,8 @@
       item('#/sessions', '全部会话', total, r.name === 'sessions' && !r.project),
       item('#/search', '全文搜索', null, r.name === 'search'),
       item('#/files', '配置与记忆', null, r.name === 'files'),
+      item('#/mcp', 'MCP 管理', null, r.name === 'mcp'),
+      item('#/skills', 'Skills 管理', null, r.name === 'skills'),
       item('#/storage', '存储与清理', null, r.name === 'storage'),
       item('#/trash', '回收站', null, r.name === 'trash'),
       h('div', { class: 'nav-section' }, '项目'),
@@ -1094,6 +1096,612 @@
 
     reloadEditor = loadEditor;
     await loadEditor();
+  }
+
+  // ================================================================ view: mcp
+
+  function parseKvLines(text, sep) {
+    const out = {};
+    for (const raw of String(text || '').split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const idx = line.indexOf(sep);
+      if (idx <= 0) throw new Error(`格式无效（应使用 ${sep} 分隔）：${line}`);
+      const k = line.slice(0, idx).trim();
+      const v = line.slice(idx + 1).trim();
+      if (!k) throw new Error(`键名不能为空：${line}`);
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function formatKvLines(obj, sep) {
+    return Object.entries(obj || {}).map(([k, v]) => `${k}${sep}${v}`).join('\n');
+  }
+
+  function openMcpModal(server, onSaved) {
+    const isEdit = !!server;
+    const cfg = (server && server.config) || { transport: 'stdio', command: '', args: [], env: {}, url: '', headers: {} };
+    const nameInput = h('input', { type: 'text', value: (server && server.name) || '', placeholder: '例如 github、filesystem' });
+    const transportSel = h('select', null,
+      h('option', { value: 'stdio' }, 'Stdio（本地命令/进程）'),
+      h('option', { value: 'http' }, 'Streamable HTTP（远程服务）'),
+      h('option', { value: 'sse' }, 'SSE（仅 Claude Code）'),
+      h('option', { value: 'ws' }, 'WebSocket（仅 Claude Code）'));
+    transportSel.value = cfg.transport || 'stdio';
+
+    const cmdInput = h('input', { type: 'text', value: cfg.command || '', placeholder: '例如 npx、uvx、node、python' });
+    const argsInput = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '每行一个参数，例如：\n-y\n@modelcontextprotocol/server-filesystem' });
+    argsInput.value = (cfg.args || []).join('\n');
+    const envInput = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '每行一个环境变量，格式 KEY=VALUE' });
+    envInput.value = formatKvLines(cfg.env, '=');
+
+    const urlInput = h('input', { type: 'text', value: cfg.url || '', placeholder: 'https://mcp.example.com/mcp' });
+    const headersInput = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '每行一个请求头，格式 Key: Value' });
+    headersInput.value = formatKvLines(cfg.headers, ': ');
+
+    const stdioFields = h('div', { class: 'form-stack' },
+      h('div', { class: 'field' }, h('label', null, '命令 (command)'), cmdInput),
+      h('div', { class: 'field' }, h('label', null, '参数 (args，每行一项)'), argsInput),
+      h('div', { class: 'field' }, h('label', null, '环境变量 (env，每行 KEY=VALUE)'), envInput));
+    const remoteFields = h('div', { class: 'form-stack' },
+      h('div', { class: 'field' }, h('label', null, '服务地址 (url)'), urlInput),
+      h('div', { class: 'field' }, h('label', null, '请求头 (headers，每行 Key: Value)'), headersInput));
+
+    const cbClaude = h('input', { type: 'checkbox', checked: isEdit ? server.targets.claude.enabled : true });
+    const cbAgy = h('input', { type: 'checkbox', checked: isEdit ? server.targets.agy.enabled : true });
+    const agyNote = h('span', { class: 'muted small' });
+
+    const syncTransportUI = () => {
+      const t = transportSel.value;
+      const isStdio = t === 'stdio';
+      stdioFields.style.display = isStdio ? '' : 'none';
+      remoteFields.style.display = isStdio ? 'none' : '';
+      const agyOk = t === 'stdio' || t === 'http';
+      cbAgy.disabled = !agyOk;
+      if (!agyOk) cbAgy.checked = false;
+      agyNote.textContent = agyOk ? '' : '（AGY 仅支持 stdio 与 Streamable HTTP）';
+    };
+    transportSel.addEventListener('change', syncTransportUI);
+    syncTransportUI();
+
+    const errEl = h('div', { class: 'info-box warn', style: { display: 'none', marginTop: '8px', marginBottom: '0' } });
+    const overlay = h('div', { class: 'overlay' });
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey, true);
+    };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    const saveBtn = h('button', { class: 'btn primary', onclick: async () => {
+      errEl.style.display = 'none';
+      try {
+        const t = transportSel.value;
+        const payload = {
+          name: nameInput.value.trim(),
+          original_name: isEdit ? server.name : null,
+          transport: t,
+          targets: { claude: cbClaude.checked, agy: cbAgy.checked },
+        };
+        if (t === 'stdio') {
+          payload.command = cmdInput.value.trim();
+          payload.args = argsInput.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          payload.env = parseKvLines(envInput.value, '=');
+        } else {
+          payload.url = urlInput.value.trim();
+          payload.headers = parseKvLines(headersInput.value, ':');
+        }
+        saveBtn.disabled = true;
+        const latest = await post('/api/mcp/save', payload);
+        close();
+        toast(isEdit ? `已保存 MCP「${payload.name}」` : `已添加 MCP「${payload.name}」`);
+        onSaved(latest);
+      } catch (e) {
+        saveBtn.disabled = false;
+        errEl.textContent = e.message;
+        errEl.style.display = '';
+      }
+    } }, '保存');
+
+    overlay.appendChild(h('div', { class: 'modal wide', role: 'dialog' },
+      h('h2', null, isEdit ? `编辑 MCP · ${server.name}` : '添加 MCP 服务器'),
+      h('div', { class: 'mbody form-stack' },
+        isEdit && server.conflict && h('div', { class: 'info-box warn', style: { marginBottom: '4px' } },
+          '该服务器在 Claude Code 与 AGY 中的配置存在差异，保存后将按当前表单内容统一同步到已勾选的 CLI。'),
+        h('div', { class: 'form-row' },
+          h('div', { class: 'field grow' }, h('label', null, '服务器名称'), nameInput),
+          h('div', { class: 'field', style: { width: '240px' } }, h('label', null, '传输协议'), transportSel)),
+        stdioFields,
+        remoteFields,
+        h('div', { class: 'field' },
+          h('label', null, '启用到 CLI'),
+          h('div', { class: 'actions', style: { gap: '16px' } },
+            h('label', { class: 'check' }, cbClaude, 'Claude Code'),
+            h('label', { class: 'check' }, cbAgy, 'Antigravity (AGY)', agyNote))),
+        errEl),
+      h('div', { class: 'mfoot' },
+        h('button', { class: 'btn', onclick: close }, '取消'),
+        saveBtn)));
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    nameInput.focus();
+  }
+
+  async function deleteMcpFlow(server, onDeleted) {
+    const cbs = [];
+    const addTarget = (id, label, present) => {
+      if (!present) return null;
+      const cb = h('input', { type: 'checkbox', checked: true });
+      cbs.push([id, cb]);
+      return h('label', { class: 'check' }, cb, label);
+    };
+    const rows = [
+      addTarget('claude', '从 Claude Code (~/.claude.json) 删除', server.targets.claude.present),
+      addTarget('agy', '从 Antigravity (mcp_config.json) 删除', server.targets.agy.present),
+      addTarget('registry', '从本地 MCP 仓库删除记录', server.in_registry),
+    ].filter(Boolean);
+    const ok = await confirmModal('删除 MCP 服务器', [
+      h('div', { style: { marginBottom: '8px' } }, `确定删除「${server.name}」？`),
+      h('div', { class: 'form-stack', style: { gap: '6px' } }, rows),
+    ], '删除', true);
+    if (!ok) return;
+    const targets = cbs.filter(([, cb]) => cb.checked).map(([id]) => id);
+    if (!targets.length) { toast('未选择任何删除目标', 'error'); return; }
+    try {
+      const latest = await post('/api/mcp/delete', { name: server.name, targets });
+      toast(`已删除 MCP「${server.name}」`);
+      onDeleted(latest);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function promoteLocalMcpFlow(item, onDone) {
+    const agyOk = item.config.transport === 'stdio' || item.config.transport === 'http';
+    const cbClaude = h('input', { type: 'checkbox', checked: true });
+    const cbAgy = h('input', { type: 'checkbox', checked: agyOk, disabled: !agyOk });
+    const cbRemove = h('input', { type: 'checkbox', checked: false });
+    const ok = await confirmModal('转为全局 MCP', [
+      h('div', { style: { marginBottom: '8px' } }, `将项目级 MCP「${item.name}」同步到全局配置：`),
+      h('div', { class: 'muted small mono', style: { marginBottom: '10px', wordBreak: 'break-all' } }, item.project_path),
+      h('div', { class: 'form-stack', style: { gap: '6px' } },
+        h('label', { class: 'check' }, cbClaude, '启用到 Claude Code 全局'),
+        h('label', { class: 'check' }, cbAgy, '同时启用到 Antigravity (AGY)' + (agyOk ? '' : '（不支持此协议）')),
+        h('label', { class: 'check' }, cbRemove, '转换后删除原项目级配置')),
+    ], '确认转换');
+    if (!ok) return;
+    try {
+      const latest = await post('/api/mcp/promote', {
+        name: item.name,
+        project_path: item.project_path,
+        enable_claude: cbClaude.checked,
+        enable_agy: cbAgy.checked,
+        remove_local: cbRemove.checked,
+      });
+      toast(`已将「${item.name}」转为全局 MCP`);
+      onDone(latest);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function viewMcp(r, seq) {
+    loading();
+    let mcpData = await get('/api/mcp');
+    if (stale(seq)) return;
+    let filterText = '';
+
+    const summaryBox = h('div');
+    const errorBox = h('div');
+    const globalBox = h('div');
+    const localBox = h('div');
+    const filterInput = h('input', {
+      type: 'search', class: 'filter', placeholder: '筛选 MCP 名称 / 命令 / URL…',
+      oninput: e => { filterText = e.target.value; renderTables(); },
+    });
+
+    const reload = async () => {
+      try {
+        mcpData = await get('/api/mcp');
+        if (stale(seq)) return;
+        renderAll();
+        toast('已重新扫描 MCP 配置');
+      } catch (e) { toast(e.message, 'error'); }
+    };
+
+    const setData = next => {
+      mcpData = next;
+      renderAll();
+    };
+
+    function renderSwitch(server, targetKey, label) {
+      const info = server.targets[targetKey];
+      if (!info.supported) {
+        return h('span', { class: 'chip gray', title: 'AGY 仅支持 stdio 与 Streamable HTTP' }, '不支持');
+      }
+      const disabled = !info.available;
+      const cb = h('input', { type: 'checkbox', checked: !!info.enabled, disabled });
+      cb.addEventListener('change', async () => {
+        const next = cb.checked;
+        cb.disabled = true;
+        try {
+          const latest = await post('/api/mcp/toggle', { name: server.name, target: targetKey, enabled: next });
+          if (stale(seq)) return;
+          toast(`${label}：已${next ? '开启' : '关闭'} ${server.name}`);
+          setData(latest);
+        } catch (e) {
+          cb.checked = !next;
+          cb.disabled = disabled;
+          toast(e.message, 'error');
+        }
+      });
+      return h('label', { class: 'switch', title: `${label}：${info.enabled ? '已启用' : '未启用'}` },
+        cb, h('span', { class: 'slider' }));
+    }
+
+    function renderAll() {
+      const errs = Object.entries(mcpData.errors || {}).filter(([, msg]) => msg);
+      fill(errorBox, errs.map(([k, msg]) =>
+        h('div', { class: 'info-box warn' }, `读取 ${k} MCP 配置失败：${msg}`)));
+
+      const all = mcpData.servers || [];
+      const cOn = all.filter(s => s.targets.claude.enabled).length;
+      const aOn = all.filter(s => s.targets.agy.enabled).length;
+      const stat = (big, k) => h('div', null, h('div', { class: 'big' }, big), h('div', { class: 'k' }, k));
+      fill(summaryBox, h('div', { class: 'panel' },
+        h('div', { class: 'kv' },
+          stat(all.length, '全局 MCP 总数'),
+          stat(cOn, 'Claude Code 已启用'),
+          stat(aOn, 'AGY 已启用'),
+          (mcpData.local_servers || []).length > 0 && stat(mcpData.local_servers.length, 'Claude 项目级 MCP')),
+        h('div', { class: 'mcp-paths muted small mono' },
+          mcpData.paths.claude && h('div', null, 'Claude Code: ' + mcpData.paths.claude + (mcpData.exists.claude ? '' : '（尚未创建）')),
+          mcpData.paths.agy && h('div', null, 'AGY:         ' + mcpData.paths.agy + (mcpData.exists.agy ? '' : '（尚未创建）')))));
+      renderTables();
+    }
+
+    function renderTables() {
+      const needle = filterText.trim().toLowerCase();
+      const all = mcpData.servers || [];
+      const list = needle
+        ? all.filter(s => [s.name, s.summary, s.config.transport].join('\n').toLowerCase().includes(needle))
+        : all;
+
+      if (!list.length) {
+        fill(globalBox, h('div', { class: 'empty' }, all.length ? '没有匹配的 MCP 服务器' : '暂未扫描到全局 MCP 服务器，可点击右上角「添加 MCP」创建'));
+      } else {
+        const rows = list.map(s => {
+          const envCount = Object.keys(s.config.env || {}).length;
+          const hdrCount = Object.keys(s.config.headers || {}).length;
+          return h('tr', null,
+            h('td', null,
+              h('div', { class: 'mcp-name' },
+                h('span', { class: 's-title' }, s.name),
+                h('span', { class: 'chip gray mono' }, s.config.transport),
+                s.conflict && h('span', { class: 'chip warn', title: 'Claude Code 与 AGY 中的配置不一致，点击编辑可统一同步' }, '配置不一致')),
+              !s.targets.claude.enabled && !s.targets.agy.enabled && h('div', { class: 'muted small' }, '当前未在任何 CLI 启用')),
+            h('td', null,
+              h('div', { class: 'mcp-target mono small', title: s.summary }, s.summary || '(未设置)'),
+              (envCount > 0 || hdrCount > 0) && h('div', { class: 'mcp-extras' },
+                envCount > 0 && h('span', { class: 'chip gray' }, `${envCount} 个环境变量`),
+                hdrCount > 0 && h('span', { class: 'chip gray' }, `${hdrCount} 个 Header`))),
+            h('td', { class: 'mcp-col-sw' }, renderSwitch(s, 'claude', 'Claude Code')),
+            h('td', { class: 'mcp-col-sw' }, renderSwitch(s, 'agy', 'AGY')),
+            h('td', null, h('div', { class: 'actions', style: { justifyContent: 'flex-end', flexWrap: 'nowrap' } },
+              h('button', { class: 'btn small', onclick: () => openMcpModal(s, setData) }, '编辑'),
+              h('button', { class: 'btn small danger', onclick: () => deleteMcpFlow(s, setData) }, '删除'))));
+        });
+        fill(globalBox, h('table', { class: 'table' },
+          h('thead', null, h('tr', null,
+            h('th', null, `全局 MCP 服务器（${list.length}）`),
+            h('th', null, '命令 / 地址'),
+            h('th', { class: 'mcp-col-sw' }, 'Claude Code'),
+            h('th', { class: 'mcp-col-sw' }, 'AGY'),
+            h('th', null, ''))),
+          h('tbody', null, rows)));
+      }
+
+      const locals = (mcpData.local_servers || []).filter(item => !needle ||
+        [item.name, item.project_path, item.summary].join('\n').toLowerCase().includes(needle));
+      if (!locals.length) {
+        fill(localBox);
+      } else {
+        fill(localBox, h('div', { class: 'panel', style: { marginTop: '16px' } },
+          h('h3', null, `Claude Code 项目级 MCP（${locals.length}）`),
+          h('div', { class: 'muted small', style: { marginBottom: '10px' } },
+            '扫描自 ~/.claude.json 中各项目作用域下的 mcpServers，可一键转为全局配置以跨 CLI 共享。'),
+          h('table', { class: 'table' },
+            h('thead', null, h('tr', null,
+              h('th', null, '名称'), h('th', null, '所属项目'), h('th', null, '命令 / 地址'), h('th', null, ''))),
+            h('tbody', null, locals.map(item => h('tr', null,
+              h('td', null, h('span', { class: 's-title' }, item.name),
+                h('span', { class: 'chip gray mono' }, item.config.transport)),
+              h('td', { class: 'small mono', title: item.project_path }, item.project_path),
+              h('td', { class: 'small mono mcp-target', title: item.summary }, item.summary || '(未设置)'),
+              h('td', null, h('div', { class: 'actions', style: { justifyContent: 'flex-end', flexWrap: 'nowrap' } },
+                h('button', { class: 'btn small', onclick: () => promoteLocalMcpFlow(item, setData) }, '转为全局'),
+                h('button', { class: 'btn small danger', onclick: async () => {
+                  const ok = await confirmModal('删除项目级 MCP',
+                    `从项目「${item.project_path}」的 Claude Code 配置中删除「${item.name}」？`, '删除', true);
+                  if (!ok) return;
+                  try {
+                    const latest = await post('/api/mcp/delete', {
+                      name: item.name, scope: 'claude_local', project_path: item.project_path,
+                    });
+                    toast(`已删除项目级 MCP「${item.name}」`);
+                    setData(latest);
+                  } catch (e) { toast(e.message, 'error'); }
+                } }, '删除')))))))));
+      }
+    }
+
+    fill(main,
+      h('div', { class: 'page-head' },
+        h('div', { class: 'grow' },
+          h('h1', null, 'MCP 管理'),
+          h('div', { class: 'sub' }, '自动扫描 Claude Code 与 Antigravity (AGY) 已配置的 MCP 服务器，统一管理开关、同步与删除')),
+        h('div', { class: 'actions' },
+          h('button', { class: 'btn primary', onclick: () => openMcpModal(null, setData) }, '+ 添加 MCP'),
+          h('button', { class: 'btn', onclick: reload }, '重新扫描'))),
+      errorBox,
+      summaryBox,
+      h('div', { class: 'toolbar' }, filterInput),
+      globalBox,
+      localBox);
+    renderAll();
+  }
+
+  // ================================================================ view: skills
+
+  function buildSkillTemplate(name, desc) {
+    const slug = (name || 'my-skill').trim();
+    const d = (desc || '描述此 Skill 的功能及何时触发使用').trim();
+    return `---\nname: ${slug}\ndescription: ${d}\n---\n\n# ${slug}\n\n在此编写具体的操作步骤、约定与验证方式。\n`;
+  }
+
+  async function openSkillModal(skill, onSaved) {
+    const isEdit = !!skill;
+    let detail = null;
+    if (isEdit) {
+      try {
+        detail = await get('/api/skill', { name: skill.name });
+      } catch (e) {
+        toast(e.message, 'error');
+        return;
+      }
+    }
+
+    const nameInput = h('input', { type: 'text', value: isEdit ? detail.name : '', placeholder: '例如 code-review、release-check' });
+    const descInput = !isEdit ? h('input', { type: 'text', placeholder: '简短描述该 Skill 的用途和触发条件（自动写入 frontmatter）' }) : null;
+    const contentInput = h('textarea', {
+      rows: 15, spellcheck: 'false', class: 'skill-editor',
+      placeholder: '请输入包含 YAML frontmatter 的 SKILL.md 内容…',
+    });
+    contentInput.value = isEdit ? detail.content : buildSkillTemplate('', '');
+
+    let manualContent = isEdit;
+    if (!isEdit) {
+      const syncTpl = () => { if (!manualContent) contentInput.value = buildSkillTemplate(nameInput.value, descInput.value); };
+      nameInput.addEventListener('input', syncTpl);
+      descInput.addEventListener('input', syncTpl);
+      contentInput.addEventListener('input', () => { manualContent = true; });
+    }
+
+    const cbClaude = h('input', { type: 'checkbox', checked: isEdit ? detail.targets.claude.enabled : true });
+    const cbAgy = h('input', { type: 'checkbox', checked: isEdit ? detail.targets.agy.enabled : true });
+    const errEl = h('div', { class: 'info-box warn', style: { display: 'none', marginTop: '8px', marginBottom: '0' } });
+
+    const overlay = h('div', { class: 'overlay' });
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey, true);
+    };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    const doSave = async () => {
+      errEl.style.display = 'none';
+      const payload = {
+        name: nameInput.value.trim(),
+        original_name: isEdit ? detail.name : null,
+        content: contentInput.value,
+        targets: { claude: cbClaude.checked, agy: cbAgy.checked },
+      };
+      saveBtn.disabled = true;
+      try {
+        const latest = await post('/api/skills/save', payload);
+        close();
+        toast(isEdit ? `已保存 Skill「${payload.name}」` : `已创建 Skill「${payload.name}」`);
+        onSaved(latest);
+      } catch (e) {
+        saveBtn.disabled = false;
+        errEl.textContent = e.message;
+        errEl.style.display = '';
+      }
+    };
+    const saveBtn = h('button', { class: 'btn primary', onclick: doSave }, '保存 (Ctrl+S)');
+    contentInput.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); }
+      if (e.key === 'Tab' && !e.shiftKey) {
+        e.preventDefault();
+        contentInput.setRangeText('  ', contentInput.selectionStart, contentInput.selectionEnd, 'end');
+      }
+    });
+
+    const extraList = isEdit && detail.extra_files && detail.extra_files.length
+      ? h('details', { class: 'small muted' },
+        h('summary', { style: { cursor: 'pointer' } }, `包含 ${detail.extra_files.length} 个附属文件（保存或同步时自动保留）`),
+        h('div', { class: 'mono', style: { marginTop: '4px' } }, detail.extra_files.map(f => h('div', null, f))))
+      : null;
+
+    overlay.appendChild(h('div', { class: 'modal wide', role: 'dialog' },
+      h('h2', null, isEdit ? `编辑 Skill · ${detail.name}` : '新建 Skill'),
+      h('div', { class: 'mbody form-stack' },
+        isEdit && detail.conflict && h('div', { class: 'info-box warn', style: { marginBottom: '4px' } },
+          '该 Skill 在 Claude Code 与 AGY 中的内容存在差异，保存后将按当前内容统一同步到已勾选的 CLI。'),
+        h('div', { class: 'field' }, h('label', null, 'Skill 名称（目录名，推荐小写字母与连字符）'), nameInput),
+        descInput && h('div', { class: 'field' }, h('label', null, '简介 (description)'), descInput),
+        h('div', { class: 'field' }, h('label', null, 'SKILL.md 内容'), contentInput),
+        extraList,
+        h('div', { class: 'field' },
+          h('label', null, '启用到 CLI'),
+          h('div', { class: 'actions', style: { gap: '16px' } },
+            h('label', { class: 'check' }, cbClaude, 'Claude Code'),
+            h('label', { class: 'check' }, cbAgy, 'Antigravity (AGY)'))),
+        errEl),
+      h('div', { class: 'mfoot' },
+        h('button', { class: 'btn', onclick: close }, '取消'),
+        saveBtn)));
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    (isEdit ? contentInput : nameInput).focus();
+  }
+
+  async function deleteSkillFlow(skill, onDeleted) {
+    const cbs = [];
+    const addTarget = (id, label, present) => {
+      if (!present) return null;
+      const cb = h('input', { type: 'checkbox', checked: true });
+      cbs.push([id, cb]);
+      return h('label', { class: 'check' }, cb, label);
+    };
+    const rows = [
+      addTarget('claude', '从 Claude Code (~/.claude/skills) 删除', skill.targets.claude.present),
+      addTarget('agy', '从 Antigravity (~/.gemini/config/skills) 删除', skill.targets.agy.in_config),
+      addTarget('agents', '从共享目录 (~/.agents/skills) 删除', skill.targets.agy.in_agents),
+      addTarget('registry', '从本地 Skill 仓库删除备份', skill.in_registry),
+    ].filter(Boolean);
+    const ok = await confirmModal('删除 Skill', [
+      h('div', { style: { marginBottom: '8px' } }, `确定删除 Skill「${skill.name}」？`),
+      skill.extra_files && skill.extra_files.length > 0 && h('div', { class: 'muted small', style: { marginBottom: '8px' } },
+        `该 Skill 目录包含 ${skill.extra_files.length} 个附属文件，将一并移除（符号链接仅解除链接，不删除源文件）。`),
+      h('div', { class: 'form-stack', style: { gap: '6px' } }, rows),
+    ], '删除', true);
+    if (!ok) return;
+    const targets = cbs.filter(([, cb]) => cb.checked).map(([id]) => id);
+    if (!targets.length) { toast('未选择任何删除目标', 'error'); return; }
+    try {
+      const latest = await post('/api/skills/delete', { name: skill.name, targets });
+      toast(`已删除 Skill「${skill.name}」`);
+      onDeleted(latest);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function viewSkills(r, seq) {
+    loading();
+    let skillData = await get('/api/skills');
+    if (stale(seq)) return;
+    let filterText = '';
+
+    const summaryBox = h('div');
+    const tableBox = h('div');
+    const filterInput = h('input', {
+      type: 'search', class: 'filter', placeholder: '筛选 Skill 名称 / 简介…',
+      oninput: e => { filterText = e.target.value; renderTable(); },
+    });
+
+    const setData = next => {
+      skillData = next;
+      renderAll();
+    };
+
+    const reload = async () => {
+      try {
+        skillData = await get('/api/skills');
+        if (stale(seq)) return;
+        renderAll();
+        toast('已重新扫描 Skills 目录');
+      } catch (e) { toast(e.message, 'error'); }
+    };
+
+    function renderSwitch(skill, targetKey, label) {
+      const info = skill.targets[targetKey];
+      const disabled = !info.available;
+      const cb = h('input', { type: 'checkbox', checked: !!info.enabled, disabled });
+      cb.addEventListener('change', async () => {
+        const next = cb.checked;
+        cb.disabled = true;
+        try {
+          const latest = await post('/api/skills/toggle', { name: skill.name, target: targetKey, enabled: next });
+          if (stale(seq)) return;
+          toast(`${label}：已${next ? '开启' : '关闭'} ${skill.name}`);
+          setData(latest);
+        } catch (e) {
+          cb.checked = !next;
+          cb.disabled = disabled;
+          toast(e.message, 'error');
+        }
+      });
+      const extraHint = targetKey === 'agy' && info.in_agents && !info.in_config ? '（来自 ~/.agents/skills）' : '';
+      return h('label', { class: 'switch', title: `${label}：${info.enabled ? '已启用' : '未启用'}${extraHint}` },
+        cb, h('span', { class: 'slider' }));
+    }
+
+    function renderAll() {
+      const all = skillData.skills || [];
+      const cOn = all.filter(s => s.targets.claude.enabled).length;
+      const aOn = all.filter(s => s.targets.agy.enabled).length;
+      const stat = (big, k) => h('div', null, h('div', { class: 'big' }, big), h('div', { class: 'k' }, k));
+      fill(summaryBox, h('div', { class: 'panel' },
+        h('div', { class: 'kv' },
+          stat(all.length, '全局 Skill 总数'),
+          stat(cOn, 'Claude Code 已启用'),
+          stat(aOn, 'AGY 已启用')),
+        h('div', { class: 'mcp-paths muted small mono' },
+          skillData.paths.claude && h('div', null, 'Claude Code: ' + skillData.paths.claude + (skillData.exists.claude ? '' : '（尚未创建）')),
+          skillData.paths.agy && h('div', null, 'AGY:         ' + skillData.paths.agy + (skillData.exists.agy ? '' : '（尚未创建）')),
+          skillData.paths.agents && skillData.exists.agents && h('div', null, 'Shared:      ' + skillData.paths.agents))));
+      renderTable();
+    }
+
+    function renderTable() {
+      const needle = filterText.trim().toLowerCase();
+      const all = skillData.skills || [];
+      const list = needle
+        ? all.filter(s => [s.name, s.title, s.description].join('\n').toLowerCase().includes(needle))
+        : all;
+
+      if (!list.length) {
+        fill(tableBox, h('div', { class: 'empty' }, all.length ? '没有匹配的 Skill' : '暂未扫描到 Skill，可点击右上角「新建 Skill」创建'));
+        return;
+      }
+      const rows = list.map(s => {
+        const isLink = s.targets.claude.is_symlink || s.targets.agy.is_symlink;
+        return h('tr', null,
+          h('td', null,
+            h('div', { class: 'mcp-name' },
+              h('span', { class: 's-title mono' }, s.name),
+              s.conflict && h('span', { class: 'chip warn', title: 'Claude Code 与 AGY 中的 Skill 内容不一致，点击编辑可统一同步' }, '内容不一致'),
+              s.extra_files && s.extra_files.length > 0 && h('span', { class: 'chip gray', title: s.extra_files.join('\n') }, `${s.extra_files.length} 个附属文件`),
+              isLink && h('span', { class: 'chip gray' }, '符号链接')),
+            !s.targets.claude.enabled && !s.targets.agy.enabled && h('div', { class: 'muted small' }, '当前未在任何 CLI 启用')),
+          h('td', null,
+            h('div', { class: 'skill-desc', title: s.description || '' }, s.description || h('span', { class: 'muted' }, '（未填写 description）')),
+            h('div', { class: 'muted small', style: { marginTop: '2px' } },
+              fmtSize(s.size) + (s.mtime ? ' · 更新于 ' + relTime(s.mtime) : ''))),
+          h('td', { class: 'mcp-col-sw' }, renderSwitch(s, 'claude', 'Claude Code')),
+          h('td', { class: 'mcp-col-sw' }, renderSwitch(s, 'agy', 'AGY')),
+          h('td', null, h('div', { class: 'actions', style: { justifyContent: 'flex-end', flexWrap: 'nowrap' } },
+            h('button', { class: 'btn small', onclick: () => openSkillModal(s, setData) }, '编辑'),
+            h('button', { class: 'btn small danger', onclick: () => deleteSkillFlow(s, setData) }, '删除'))));
+      });
+      fill(tableBox, h('table', { class: 'table' },
+        h('thead', null, h('tr', null,
+          h('th', null, `全局 Skills（${list.length}）`),
+          h('th', null, '简介 / 大小'),
+          h('th', { class: 'mcp-col-sw' }, 'Claude Code'),
+          h('th', { class: 'mcp-col-sw' }, 'AGY'),
+          h('th', null, ''))),
+        h('tbody', null, rows)));
+    }
+
+    fill(main,
+      h('div', { class: 'page-head' },
+        h('div', { class: 'grow' },
+          h('h1', null, 'Skills 管理'),
+          h('div', { class: 'sub' }, '自动扫描 Claude Code 与 Antigravity (AGY) 的 Skills，统一管理开关、内容编辑与跨 CLI 同步')),
+        h('div', { class: 'actions' },
+          h('button', { class: 'btn primary', onclick: () => openSkillModal(null, setData) }, '+ 新建 Skill'),
+          h('button', { class: 'btn', onclick: reload }, '重新扫描'))),
+      summaryBox,
+      h('div', { class: 'toolbar' }, filterInput),
+      tableBox);
+    renderAll();
   }
 
   // ================================================================ view: storage

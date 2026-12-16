@@ -130,6 +130,20 @@ class AgyStore:
     def summary_db_path(self):
         return self.root / "conversation_summaries.db"
 
+    @property
+    def mcp_config_path(self):
+        return self.config_dir / "mcp_config.json"
+
+    @property
+    def skills_dir(self):
+        return self.config_dir / "skills"
+
+    @property
+    def extra_skills_dirs(self):
+        if self.agents_dir is not None:
+            return [self.agents_dir / "skills"]
+        return []
+
     # ------------------------------------------------------------------ metadata loading
 
     def _read_db_meta(self):

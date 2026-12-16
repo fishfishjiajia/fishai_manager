@@ -185,17 +185,33 @@ class Store:
     assistant_name = "Claude"
     cli_name = "claude"
 
-    def __init__(self, claude_dir=None, data_dir=None):
+    def __init__(self, claude_dir=None, data_dir=None, claude_json=None):
         self.root = Path(claude_dir or default_claude_dir()).expanduser().resolve()
         self.data_dir = Path(data_dir or default_data_dir()).expanduser().resolve()
         self.trash_dir = self.data_dir / "trash"
+        self._claude_json = Path(claude_json).expanduser().resolve() if claude_json is not None else None
         self._lock = threading.RLock()
         self._summary_cache = {}
         self._transcript_cache = collections.OrderedDict()
 
     @property
+    def mcp_config_path(self):
+        if self._claude_json is not None:
+            return self._claude_json
+        inside = self.root / ".claude.json"
+        if inside.is_file():
+            return inside
+        if self.root.name == ".claude":
+            return self.root.parent / ".claude.json"
+        return inside
+
+    @property
     def projects_dir(self):
         return self.root / "projects"
+
+    @property
+    def skills_dir(self):
+        return self.root / "skills"
 
     # ------------------------------------------------------------------ validation
 

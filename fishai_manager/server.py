@@ -17,6 +17,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__, parsing
 from .agy_store import AgyStore
+from .mcp_manager import McpManager
+from .skill_manager import SkillManager
 from .store import Store, StoreError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -45,6 +47,16 @@ class ApiServer(ThreadingHTTPServer):
             self.stores = {key: store}
         self.default_source = default_source or next(iter(self.stores))
         self.store = self.stores[self.default_source]
+        self.mcp = McpManager(
+            claude_store=self.stores.get("claude"),
+            agy_store=self.stores.get("agy"),
+            data_dir=self.store.data_dir,
+        )
+        self.skills = SkillManager(
+            claude_store=self.stores.get("claude"),
+            agy_store=self.stores.get("agy"),
+            data_dir=self.store.data_dir,
+        )
         self.token = token
         self.allowed_hosts = allowed_hosts
 
@@ -276,6 +288,18 @@ def api_settings(h):
     h._json(h.store.get_settings())
 
 
+def api_mcp(h):
+    h._json(h.server.mcp.list_mcp())
+
+
+def api_skills(h):
+    h._json(h.server.skills.list_skills())
+
+
+def api_skill_detail(h):
+    h._json(h.server.skills.get_skill(h._query().get("name")))
+
+
 # ---------------------------------------------------------------------- POST handlers
 
 def api_rename(h):
@@ -350,11 +374,56 @@ def api_settings_update(h):
     h._json(h.get_store(b.get("source")).update_setting(b.get("key"), b.get("enabled")))
 
 
+def api_mcp_toggle(h):
+    b = h._body()
+    h._json(h.server.mcp.toggle(b.get("name"), b.get("target"), b.get("enabled")))
+
+
+def api_mcp_save(h):
+    h._json(h.server.mcp.save(h._body()))
+
+
+def api_mcp_delete(h):
+    b = h._body()
+    h._json(h.server.mcp.delete(
+        b.get("name"),
+        targets=b.get("targets"),
+        scope=b.get("scope") or "global",
+        project_path=b.get("project_path"),
+    ))
+
+
+def api_mcp_promote(h):
+    b = h._body()
+    h._json(h.server.mcp.promote_local(
+        b.get("name"),
+        b.get("project_path"),
+        enable_claude=bool(b.get("enable_claude", True)),
+        enable_agy=bool(b.get("enable_agy", False)),
+        remove_local=bool(b.get("remove_local", False)),
+    ))
+
+
+def api_skills_toggle(h):
+    b = h._body()
+    h._json(h.server.skills.toggle(b.get("name"), b.get("target"), b.get("enabled")))
+
+
+def api_skills_save(h):
+    h._json(h.server.skills.save(h._body()))
+
+
+def api_skills_delete(h):
+    b = h._body()
+    h._json(h.server.skills.delete(b.get("name"), targets=b.get("targets")))
+
+
 GET_ROUTES = {
     "/api/overview": api_overview, "/api/sessions": api_sessions, "/api/session": api_session,
     "/api/record": api_record, "/api/export": api_export, "/api/artifact": api_artifact,
     "/api/search": api_search, "/api/trash": api_trash, "/api/storage": api_storage,
     "/api/files": api_files, "/api/file": api_file, "/api/settings": api_settings,
+    "/api/mcp": api_mcp, "/api/skills": api_skills, "/api/skill": api_skill_detail,
 }
 POST_ROUTES = {
     "/api/session/rename": api_rename, "/api/session/tag": api_tag,
@@ -363,6 +432,10 @@ POST_ROUTES = {
     "/api/trash/purge": api_trash_purge, "/api/orphans/clean": api_orphans_clean,
     "/api/file/save": api_file_save, "/api/file/delete": api_file_delete,
     "/api/settings": api_settings_update,
+    "/api/mcp/toggle": api_mcp_toggle, "/api/mcp/save": api_mcp_save,
+    "/api/mcp/delete": api_mcp_delete, "/api/mcp/promote": api_mcp_promote,
+    "/api/skills/toggle": api_skills_toggle, "/api/skills/save": api_skills_save,
+    "/api/skills/delete": api_skills_delete,
 }
 
 

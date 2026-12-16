@@ -331,9 +331,19 @@
       item('#/storage', '存储与清理', null, r.name === 'storage'),
       item('#/trash', '回收站', null, r.name === 'trash'),
       h('div', { class: 'nav-section' }, '项目'),
-      ov.projects.length ? ov.projects.map(p => item('#/sessions/' + encodeURIComponent(p.name), basename(p.path),
-        p.sessions, (r.name === 'sessions' || r.name === 'session') && r.project === p.name,
-        { title: p.path, dot: p.running > 0 })) : h('div', { class: 'muted small', style: { padding: '4px 10px' } }, '暂无项目'),
+      ov.projects.length ? ov.projects.map(p => h('div', {
+        class: 'nav-row' + ((r.name === 'sessions' || r.name === 'session') && r.project === p.name ? ' active' : ''),
+      },
+        item('#/sessions/' + encodeURIComponent(p.name), basename(p.path),
+          p.sessions, (r.name === 'sessions' || r.name === 'session') && r.project === p.name,
+          { title: p.path, dot: p.running > 0 }),
+        h('button', {
+          type: 'button',
+          class: 'nav-del',
+          title: '删除项目：' + p.path,
+          'aria-label': '删除项目 ' + basename(p.path),
+          onclick: e => { e.preventDefault(); e.stopPropagation(); doDeleteProject(p); },
+        }, '×'))) : h('div', { class: 'muted small', style: { padding: '4px 10px' } }, '暂无项目'),
     );
   }
 
@@ -401,6 +411,49 @@
       if (bad.length) toast('以下会话未删除：\n' + bad.map(x => x.id.slice(0, 8) + ': ' + x.error).join('\n'), 'error');
       await loadOverview();
       after();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function doDeleteProject(proj) {
+    if (!proj) return;
+    if (proj.running > 0) {
+      await modal({
+        title: '无法删除项目',
+        body: [
+          h('div', null, `项目「${basename(proj.path)}」当前有 ${proj.running} 个正在运行的会话，请先退出相关 ${sourceLabel()} 进程后再删除。`),
+          h('div', { class: 'muted small mono', style: { marginTop: '6px', wordBreak: 'break-all' } }, proj.path),
+        ],
+        buttons: [{ label: '关闭', class: 'primary', value: null }],
+      });
+      return;
+    }
+    const perm = h('input', { type: 'checkbox' });
+    const summary = isAgy()
+      ? `将删除该项目在 AGY 中的全部 ${proj.sessions} 个会话及其子代理与关联数据（共 ${fmtSize(proj.size)}），移到回收站后可随时恢复。`
+      : `将删除该项目在 .claude 中的全部记录（${proj.sessions} 个会话` +
+        (proj.memory_files ? `、${proj.memory_files} 个项目记忆文件` : '') +
+        `，共 ${fmtSize(proj.size)}），移到回收站后可随时恢复。`;
+    const body = [
+      h('div', { style: { fontWeight: '600', marginBottom: '4px' } }, basename(proj.path)),
+      h('div', { class: 'muted small mono', style: { marginBottom: '10px', wordBreak: 'break-all' } }, proj.path),
+      h('div', { style: { marginBottom: '8px' } }, summary),
+      h('div', { class: 'info-box', style: { marginBottom: '10px' } }, '仅删除 CLI 会话/记忆数据，不会影响磁盘上的项目源代码目录。'),
+      h('label', { class: 'check small' }, perm, '永久删除（不经过回收站，无法恢复）'),
+    ];
+    const ok = await confirmModal('删除项目', body, '删除项目', true);
+    if (!ok) return;
+    try {
+      await post('/api/project/delete', { project: proj.name, permanent: perm.checked });
+      const prefix = proj.name + '/';
+      for (const k of [...state.selected]) if (k.startsWith(prefix)) state.selected.delete(k);
+      toast(`已${perm.checked ? '永久删除' : '移到回收站'}项目「${basename(proj.path)}」`);
+      await loadOverview();
+      const r = parseRoute();
+      if ((r.name === 'sessions' || r.name === 'session') && r.project === proj.name) {
+        location.hash = '#/sessions';
+      } else {
+        router();
+      }
     } catch (e) { toast(e.message, 'error'); }
   }
 
@@ -524,7 +577,9 @@
           h('h1', null, proj ? basename(proj.path) : '全部会话'),
           h('div', { class: 'sub' }, (proj ? proj.path + ' · ' : `${state.overview.projects.length} 个项目 · `) +
             `${all.length} 个会话 · ${fmtSize(totalSize)}`)),
-        h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: reload }, '刷新'))),
+        h('div', { class: 'actions' },
+          proj && h('button', { class: 'btn danger', onclick: () => doDeleteProject(proj) }, '删除项目'),
+          h('button', { class: 'btn', onclick: reload }, '刷新'))),
       h('div', { class: 'toolbar' },
         filterInput,
         select(f.tag, [['', '全部标签'], ['__none', '无标签'], ...tags.map(t => [t, '#' + t])],
@@ -1111,7 +1166,7 @@
     const data = await get('/api/trash');
     if (stale(seq)) return;
     const entries = data.entries;
-    const kinds = { session: '会话', orphans: '孤立数据', file: '文件' };
+    const kinds = { session: '会话', project: '项目', orphans: '孤立数据', file: '文件' };
     const restore = async e => {
       try {
         const res = await post('/api/trash/restore', { id: e.id });
@@ -1143,7 +1198,9 @@
           h('td', { class: 'nowrap' }, kinds[e.kind] || e.kind),
           h('td', null,
             h('div', { class: 's-title' }, e.label),
-            e.info && e.info.cwd && h('div', { class: 's-sub' }, e.info.cwd),
+            e.info && (e.info.cwd || (e.info.path && e.info.path !== e.label)) && h('div', { class: 's-sub' }, e.info.cwd || e.info.path),
+            e.kind === 'project' && e.info && h('div', { class: 's-sub' },
+              `${e.info.sessions || 0} 个会话` + (e.info.memory_files ? ` · ${e.info.memory_files} 个记忆文件` : '')),
             e.foreign && h('span', { class: 'chip warn' }, '来自其他数据目录'),
             h('details', { class: 'small muted' }, h('summary', { style: { cursor: 'pointer' } }, `${e.items.length} 个文件/目录`),
               e.items.map(i => h('div', { class: 'mono' }, i.orig + '  (' + fmtSize(i.size) + ')')))),

@@ -751,6 +751,59 @@ class AgyStore:
                 results.append({"project": project, "id": sid, "ok": False, "error": str(exc)})
         return results
 
+    def delete_project(self, project, permanent=False):
+        if not isinstance(project, str) or not project or project in (".", "..") \
+                or "/" in project or "\\" in project or "\x00" in project:
+            raise StoreError("非法的项目名")
+        entries, _db_meta, children_map, running = self._collect_sessions()
+        matched = [e for e in entries if e["project"] == project]
+        if not matched:
+            raise StoreError("项目不存在: %s" % project, 404)
+
+        all_sids = []
+        seen_sids = set()
+        queue = collections.deque(e["id"] for e in matched)
+        while queue:
+            sid = queue.popleft()
+            if sid in seen_sids:
+                continue
+            seen_sids.add(sid)
+            all_sids.append(sid)
+            for cid in children_map.get(sid, []):
+                if cid not in seen_sids:
+                    queue.append(cid)
+
+        live = [sid for sid in all_sids if sid in running]
+        if live:
+            raise StoreError("项目中有 %d 个正在运行的 AGY 会话，请先退出后再删除" % len(live))
+
+        paths = []
+        seen_paths = set()
+        for sid in all_sids:
+            for p in self.related_paths(project, sid):
+                key = str(p)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    paths.append(p)
+
+        proj_path = matched[0].get("cwd") or _DEFAULT_PROJECT_LABEL
+        total_size = sum(path_size(p) for p in paths)
+        with self._lock:
+            if permanent:
+                for p in paths:
+                    remove_path(p)
+            else:
+                self._to_trash(
+                    "project", proj_path,
+                    {"project": project, "path": proj_path,
+                     "sessions": len(matched), "total_conversations": len(all_sids)},
+                    paths,
+                )
+            self._summary_cache.clear()
+            self._transcript_cache.clear()
+        return {"project": project, "path": proj_path, "sessions": len(matched),
+                "total_conversations": len(all_sids), "size": total_size}
+
     def list_trash(self):
         entries = []
         if not self.trash_dir.is_dir():

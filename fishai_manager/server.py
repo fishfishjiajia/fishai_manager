@@ -307,6 +307,13 @@ def api_delete(h):
     h._json({"results": store.delete_sessions(items, permanent=bool(b.get("permanent")))})
 
 
+def api_project_delete(h):
+    b = h._body()
+    store = h.get_store(b.get("source"))
+    res = store.delete_project(b.get("project"), permanent=bool(b.get("permanent")))
+    h._json({"ok": True, **res})
+
+
 def api_trash_restore(h):
     b = h._body()
     h._json({"problems": h.get_store(b.get("source")).restore(b.get("id"))})
@@ -351,7 +358,8 @@ GET_ROUTES = {
 }
 POST_ROUTES = {
     "/api/session/rename": api_rename, "/api/session/tag": api_tag,
-    "/api/sessions/delete": api_delete, "/api/trash/restore": api_trash_restore,
+    "/api/sessions/delete": api_delete, "/api/project/delete": api_project_delete,
+    "/api/trash/restore": api_trash_restore,
     "/api/trash/purge": api_trash_purge, "/api/orphans/clean": api_orphans_clean,
     "/api/file/save": api_file_save, "/api/file/delete": api_file_delete,
     "/api/settings": api_settings_update,

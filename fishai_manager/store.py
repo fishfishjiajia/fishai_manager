@@ -533,6 +533,65 @@ class Store:
                 results.append({"project": project, "id": sid, "ok": False, "error": str(exc)})
         return results
 
+    def delete_project(self, project, permanent=False):
+        pdir = self.project_dir(project)
+        running = self.running_sessions()
+        sfiles = list(self._session_files(pdir))
+        live = [(f.stem, running[f.stem]) for f in sfiles if f.stem in running]
+        if live:
+            pids = ", ".join(str(info.get("pid")) for _, info in live if info.get("pid"))
+            raise StoreError("项目中有正在运行的会话%s，请先退出相关 Claude 进程"
+                             % ((" (pid %s)" % pids) if pids else ""))
+
+        cwds = collections.Counter()
+        for f in sfiles:
+            try:
+                info, _ = self._summary(f)
+                if info.get("cwd"):
+                    cwds[info["cwd"]] += 1
+            except OSError:
+                continue
+        exact = [c for c in cwds if sanitize_path(c) == pdir.name]
+        proj_path = exact[0] if exact else (cwds.most_common(1)[0][0] if cwds else guess_project_path(pdir.name))
+
+        other_dirs = [d for d in self._project_dirs() if d.name != pdir.name]
+        paths = []
+        seen = set()
+        for f in sfiles:
+            sid = f.stem
+            elsewhere = any((d / (sid + ".jsonl")).exists() for d in other_dirs)
+            if not elsewhere:
+                extra = [self.root / base / sid for base in _SESSION_DIRS]
+                extra.append(self.root / "debug" / (sid + ".txt"))
+                todos = self.root / "todos"
+                if todos.is_dir():
+                    extra += sorted(todos.glob(sid + "-*.json"))
+                for p in extra:
+                    key = str(p)
+                    if key not in seen and (p.exists() or p.is_symlink()):
+                        seen.add(key)
+                        paths.append(p)
+        paths.append(pdir)
+
+        total_size = sum(path_size(p) for p in paths)
+        mem_dir = pdir / "memory"
+        mem_count = len(list(mem_dir.glob("*.md"))) if mem_dir.is_dir() else 0
+        with self._lock:
+            if permanent:
+                for p in paths:
+                    remove_path(p)
+            else:
+                self._to_trash(
+                    "project", proj_path,
+                    {"project": project, "path": proj_path,
+                     "sessions": len(sfiles), "memory_files": mem_count},
+                    paths,
+                )
+            self._summary_cache.clear()
+            self._transcript_cache.clear()
+        return {"project": project, "path": proj_path, "sessions": len(sfiles),
+                "memory_files": mem_count, "size": total_size}
+
     def list_trash(self):
         entries = []
         if not self.trash_dir.is_dir():

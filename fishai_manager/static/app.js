@@ -881,74 +881,164 @@
 
   async function viewFiles(r, seq) {
     loading();
-    const data = await get('/api/files');
+    const [data, settings] = await Promise.all([get('/api/files'), get('/api/settings')]);
     if (stale(seq)) return;
-    const files = data.files;
+    let files = data.files;
+    let settingsData = settings;
     const path = r.params.path || (files[0] && files[0].path);
-    const groups = {};
-    files.forEach(f => { (groups[f.group] = groups[f.group] || []).push(f); });
-    const list = h('div', { class: 'file-list' }, Object.entries(groups).map(([g, fs]) => [
-      h('div', { class: 'group' }, g),
-      fs.map(f => h('a', { class: 'nav-item' + (f.path === path ? ' active' : ''), href: '#/files' + qs({ path: f.path }), title: f.path },
-        h('span', { class: 'label' }, f.name), h('span', { class: 'count' }, f.exists === false ? '未创建' : fmtSize(f.size)))),
-    ]));
+    const settingsBox = h('div', { class: 'panel settings-card' });
+    const list = h('div', { class: 'file-list' });
     const editor = h('div', { class: 'editor' });
+    let reloadEditor = null;
+
+    function renderFileList() {
+      const groups = {};
+      files.forEach(f => { (groups[f.group] = groups[f.group] || []).push(f); });
+      fill(list, Object.entries(groups).map(([g, fs]) => [
+        h('div', { class: 'group' }, g),
+        fs.map(f => h('a', { class: 'nav-item' + (f.path === path ? ' active' : ''), href: '#/files' + qs({ path: f.path }), title: f.path },
+          h('span', { class: 'label' }, f.name), h('span', { class: 'count' }, f.exists === false ? '未创建' : fmtSize(f.size)))),
+      ]));
+    }
+
+    async function refreshFiles() {
+      const latest = await get('/api/files');
+      if (stale(seq)) return;
+      files = latest.files;
+      renderFileList();
+    }
+
+    function optBadge(opt) {
+      if (!opt.supported) return h('span', { class: 'chip gray' }, '暂不支持');
+      if (!opt.config_key) return null;
+      const valText = typeof opt.current_value === 'boolean'
+        ? (opt.current_value ? 'true' : 'false')
+        : String(opt.current_value || '');
+      const text = opt.explicit ? `${opt.config_key} = ${valText}` : `${opt.config_key}（默认 ${valText}）`;
+      const cls = opt.danger && opt.enabled ? 'chip warn mono' : (opt.enabled ? 'chip mono' : 'chip gray mono');
+      return h('span', { class: cls }, text);
+    }
+
+    function renderSettings() {
+      const sp = settingsData.settings_path;
+      const head = h('div', { class: 'settings-head' },
+        h('h3', null, '常用配置开关'),
+        h('a', { class: 'link mono', href: '#/files' + qs({ path: sp }), title: '在下方编辑器打开配置文件' },
+          sp + (settingsData.exists ? '' : '（尚未创建）')));
+      const errBox = settingsData.error
+        ? h('div', { class: 'info-box warn', style: { marginBottom: '10px' } },
+          `配置文件 ${sp} 解析失败（${settingsData.error}），请先在下方编辑器修复后再使用快捷开关。`)
+        : null;
+      const grid = h('div', { class: 'settings-grid' }, (settingsData.options || []).map(opt => {
+        const disabled = !opt.supported || !!settingsData.error;
+        const cb = h('input', { type: 'checkbox', checked: !!opt.enabled, disabled });
+        cb.addEventListener('change', async () => {
+          const next = cb.checked;
+          if (path === sp && state.fileDirty) {
+            const ok = await confirmModal('覆盖未保存修改',
+              `当前编辑器中的 ${sp} 有未保存修改，切换开关会更新磁盘文件并重新加载，确定继续？`, '继续', true);
+            if (!ok) { cb.checked = !next; return; }
+          }
+          cb.disabled = true;
+          try {
+            settingsData = await post('/api/settings', { key: opt.key, enabled: next });
+            if (stale(seq)) return;
+            toast((next ? '已开启 ' : '已关闭 ') + opt.label);
+            renderSettings();
+            await refreshFiles();
+            if (path === sp && reloadEditor) await reloadEditor();
+          } catch (e) {
+            cb.checked = !next;
+            cb.disabled = disabled;
+            toast(e.message, 'error');
+          }
+        });
+        const itemCls = 'setting-item' + (!opt.supported ? ' is-disabled' : '') + (opt.danger && opt.enabled ? ' is-danger' : '');
+        const swCls = 'switch' + (opt.danger ? ' danger' : '');
+        return h('div', { class: itemCls },
+          h('div', { class: 'setting-meta' },
+            h('div', { class: 'setting-title' }, h('span', { class: 'name' }, opt.label), optBadge(opt)),
+            h('div', { class: 'setting-desc' }, opt.description)),
+          h('label', { class: swCls, title: disabled ? (opt.supported ? '配置文件有误' : '当前数据源不支持') : opt.label },
+            cb, h('span', { class: 'slider' })));
+      }));
+      fill(settingsBox, head, errBox, grid);
+    }
+
+    renderSettings();
+    renderFileList();
     fill(main,
       h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', null, '配置与记忆'),
         h('div', { class: 'sub' }, isAgy()
           ? '直接编辑 AGY 目录中的 GEMINI.md、settings.json、mcp_config.json、规则与 Skills 等文件'
           : '直接编辑 .claude 目录中的 CLAUDE.md、settings.json、项目记忆（memory）等文件'))),
+      settingsBox,
       files.length ? h('div', { class: 'files' }, list, editor) : h('div', { class: 'empty' }, '没有可编辑的文件'));
     if (!path) return;
-    fill(editor, h('div', { class: 'loading' }, '加载中…'));
-    const file = await get('/api/file', { path });
-    if (stale(seq)) return;
-    let original = file.content;
-    const dirty = h('span', { class: 'dirty' });
-    const ta = h('textarea', {
-      spellcheck: 'false',
-      placeholder: file.exists === false ? '文件尚未创建，输入内容并按 Ctrl+S 保存即可自动创建…' : null,
-    });
-    ta.value = file.content;
-    const setDirty = () => {
-      state.fileDirty = ta.value !== original;
-      dirty.textContent = state.fileDirty ? '● 未保存' : '';
-    };
-    const save = async () => {
-      try {
-        const wasNew = file.exists === false;
-        await post('/api/file/save', { path, content: ta.value });
-        original = ta.value;
-        setDirty();
-        toast(wasNew ? '已创建并保存' : '已保存');
-        if (wasNew) router();
-      } catch (e) { toast(e.message, 'error'); }
-    };
-    ta.addEventListener('input', setDirty);
-    ta.addEventListener('keydown', e => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
-      if (e.key === 'Tab' && !e.shiftKey) {
-        e.preventDefault();
-        ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end');
-        setDirty();
-      }
-    });
-    const del = file.deletable && h('button', { class: 'btn danger', onclick: async () => {
-      if (!await confirmModal('删除文件', `将 ${path} 移到回收站？`, '删除', true)) return;
-      try {
-        await post('/api/file/delete', { path });
-        state.fileDirty = false;
-        toast('已移到回收站');
-        location.hash = '#/files';
-      } catch (e) { toast(e.message, 'error'); }
-    } }, '删除');
-    fill(editor,
-      h('div', { class: 'bar' }, h('span', { class: 'path' }, path), dirty,
-        h('span', { class: 'muted small' }, file.mtime ? ('修改于 ' + fmtTime(file.mtime)) : '尚未创建，保存后自动生成'),
-        del, h('button', { class: 'btn primary', onclick: save }, '保存 (Ctrl+S)')),
-      path.endsWith('.json') && h('div', { class: 'muted small' }, '保存前会校验 JSON 格式。注意：此文件可能包含 API 密钥等敏感信息。'),
-      ta);
-    setDirty();
+
+    async function loadEditor() {
+      fill(editor, h('div', { class: 'loading' }, '加载中…'));
+      const file = await get('/api/file', { path });
+      if (stale(seq)) return;
+      let original = file.content;
+      let exists = file.exists !== false;
+      const dirty = h('span', { class: 'dirty' });
+      const mtimeEl = h('span', { class: 'muted small' }, file.mtime ? ('修改于 ' + fmtTime(file.mtime)) : '尚未创建，保存后自动生成');
+      const ta = h('textarea', {
+        spellcheck: 'false',
+        placeholder: !exists ? '文件尚未创建，输入内容并按 Ctrl+S 保存即可自动创建…' : null,
+      });
+      ta.value = file.content;
+      const setDirty = () => {
+        state.fileDirty = ta.value !== original;
+        dirty.textContent = state.fileDirty ? '● 未保存' : '';
+      };
+      const save = async () => {
+        try {
+          const wasNew = !exists;
+          await post('/api/file/save', { path, content: ta.value });
+          original = ta.value;
+          exists = true;
+          setDirty();
+          toast(wasNew ? '已创建并保存' : '已保存');
+          if (path === settingsData.settings_path) {
+            settingsData = await get('/api/settings');
+            if (!stale(seq)) renderSettings();
+          }
+          await refreshFiles();
+          const latestFile = await get('/api/file', { path });
+          if (!stale(seq) && latestFile.mtime) mtimeEl.textContent = '修改于 ' + fmtTime(latestFile.mtime);
+        } catch (e) { toast(e.message, 'error'); }
+      };
+      ta.addEventListener('input', setDirty);
+      ta.addEventListener('keydown', e => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+        if (e.key === 'Tab' && !e.shiftKey) {
+          e.preventDefault();
+          ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end');
+          setDirty();
+        }
+      });
+      const del = file.deletable && h('button', { class: 'btn danger', onclick: async () => {
+        if (!await confirmModal('删除文件', `将 ${path} 移到回收站？`, '删除', true)) return;
+        try {
+          await post('/api/file/delete', { path });
+          state.fileDirty = false;
+          toast('已移到回收站');
+          location.hash = '#/files';
+        } catch (e) { toast(e.message, 'error'); }
+      } }, '删除');
+      fill(editor,
+        h('div', { class: 'bar' }, h('span', { class: 'path' }, path), dirty,
+          mtimeEl,
+          del, h('button', { class: 'btn primary', onclick: save }, '保存 (Ctrl+S)')),
+        path.endsWith('.json') && h('div', { class: 'muted small' }, '保存前会校验 JSON 格式。注意：此文件可能包含 API 密钥等敏感信息。'),
+        ta);
+      setDirty();
+    }
+
+    reloadEditor = loadEditor;
+    await loadEditor();
   }
 
   // ================================================================ view: storage

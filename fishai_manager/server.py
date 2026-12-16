@@ -272,6 +272,10 @@ def api_file(h):
     h._json(h.store.read_file(h._query().get("path")))
 
 
+def api_settings(h):
+    h._json(h.store.get_settings())
+
+
 # ---------------------------------------------------------------------- POST handlers
 
 def api_rename(h):
@@ -334,17 +338,23 @@ def api_file_delete(h):
     h._json({"ok": True})
 
 
+def api_settings_update(h):
+    b = h._body()
+    h._json(h.get_store(b.get("source")).update_setting(b.get("key"), b.get("enabled")))
+
+
 GET_ROUTES = {
     "/api/overview": api_overview, "/api/sessions": api_sessions, "/api/session": api_session,
     "/api/record": api_record, "/api/export": api_export, "/api/artifact": api_artifact,
     "/api/search": api_search, "/api/trash": api_trash, "/api/storage": api_storage,
-    "/api/files": api_files, "/api/file": api_file,
+    "/api/files": api_files, "/api/file": api_file, "/api/settings": api_settings,
 }
 POST_ROUTES = {
     "/api/session/rename": api_rename, "/api/session/tag": api_tag,
     "/api/sessions/delete": api_delete, "/api/trash/restore": api_trash_restore,
     "/api/trash/purge": api_trash_purge, "/api/orphans/clean": api_orphans_clean,
     "/api/file/save": api_file_save, "/api/file/delete": api_file_delete,
+    "/api/settings": api_settings_update,
 }
 
 

@@ -151,6 +151,34 @@ def _within(base, target):
         return False
 
 
+def load_json_object(path):
+    """Read a JSON object from *path*, returning ``(dict_or_none, exists, error_msg)``."""
+    if not path.is_file():
+        return {}, False, None
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+    except OSError as exc:
+        return None, True, "读取失败: %s" % exc
+    if not text.strip():
+        return {}, True, None
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        return None, True, "JSON 格式错误: %s" % exc
+    if not isinstance(data, dict):
+        return None, True, "配置文件根节点必须是 JSON 对象"
+    return data, True, None
+
+
+def write_json_object(path, data):
+    """Atomically write *data* as formatted UTF-8 JSON to *path*."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    tmp = path.with_name(path.name + ".cm-tmp")
+    tmp.write_bytes(content.encode("utf-8"))
+    os.replace(str(tmp), str(path))
+
+
 class Store:
     source = "claude"
     source_label = "Claude Code"
@@ -653,7 +681,8 @@ class Store:
                               "deletable": False, "exists": False})
 
         add(self.root / "CLAUDE.md", "全局配置", deletable=False, creatable=True)
-        for name in ("settings.json", "settings.local.json", "keybindings.json"):
+        add(self.root / "settings.json", "全局配置", deletable=False, creatable=True)
+        for name in ("settings.local.json", "keybindings.json"):
             add(self.root / name, "全局配置", deletable=False)
         for sub, group in (("agents", "Agents"), ("commands", "Commands"),
                            ("output-styles", "Output Styles")):
@@ -707,3 +736,79 @@ class Store:
             raise StoreError("该文件不可删除")
         with self._lock:
             self._to_trash("file", rel, {}, [path])
+
+    # ------------------------------------------------------------------ quick settings
+
+    def get_settings(self):
+        path = self.root / "settings.json"
+        data, exists, err = load_json_object(path)
+        cfg = data if isinstance(data, dict) else {}
+
+        perms = cfg.get("permissions")
+        mode = perms.get("defaultMode") if isinstance(perms, dict) else None
+        bypass_explicit = isinstance(mode, str) and bool(mode)
+        bypass_enabled = mode == "bypassPermissions"
+
+        auto_mem = cfg.get("autoMemoryEnabled")
+        auto_mem_explicit = isinstance(auto_mem, bool)
+        auto_mem_enabled = auto_mem if auto_mem_explicit else True
+
+        return {
+            "settings_path": "settings.json",
+            "exists": exists,
+            "error": err,
+            "options": [
+                {
+                    "key": "bypass_permissions",
+                    "label": "Bypass 权限模式",
+                    "description": "在 settings.json 中设置 permissions.defaultMode = \"bypassPermissions\"，跳过工具与命令执行权限确认（仅建议在受信任或隔离环境开启）",
+                    "supported": True,
+                    "danger": True,
+                    "config_key": "permissions.defaultMode",
+                    "enabled": bypass_enabled,
+                    "explicit": bypass_explicit,
+                    "current_value": mode if bypass_explicit else "default",
+                },
+                {
+                    "key": "auto_memory",
+                    "label": "自动记忆",
+                    "description": "在 settings.json 中设置 autoMemoryEnabled，控制是否自动记录和更新项目记忆（memory）；未配置时默认开启",
+                    "supported": True,
+                    "danger": False,
+                    "config_key": "autoMemoryEnabled",
+                    "enabled": auto_mem_enabled,
+                    "explicit": auto_mem_explicit,
+                    "current_value": auto_mem_enabled,
+                },
+            ],
+        }
+
+    def update_setting(self, key, enabled):
+        if not isinstance(enabled, bool):
+            raise StoreError("enabled 必须是布尔值")
+        if key not in ("bypass_permissions", "auto_memory"):
+            raise StoreError("未知的配置项: %s" % key)
+        path = self.root / "settings.json"
+        with self._lock:
+            data, _exists, err = load_json_object(path)
+            if err:
+                raise StoreError("无法修改 settings.json：%s" % err)
+            if key == "bypass_permissions":
+                if enabled:
+                    perms = data.get("permissions")
+                    if perms is None:
+                        perms = {}
+                        data["permissions"] = perms
+                    elif not isinstance(perms, dict):
+                        raise StoreError("settings.json 中的 permissions 字段不是对象")
+                    perms["defaultMode"] = "bypassPermissions"
+                else:
+                    perms = data.get("permissions")
+                    if isinstance(perms, dict) and perms.get("defaultMode") == "bypassPermissions":
+                        perms.pop("defaultMode", None)
+                        if not perms:
+                            data.pop("permissions", None)
+            elif key == "auto_memory":
+                data["autoMemoryEnabled"] = enabled
+            write_json_object(path, data)
+        return self.get_settings()

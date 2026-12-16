@@ -21,9 +21,11 @@ from .store import (
     _iso_from_mtime,
     _within,
     default_data_dir,
+    load_json_object,
     path_size,
     remove_path,
     sanitize_path,
+    write_json_object,
 )
 
 _DEFAULT_PROJECT = "_default"
@@ -909,7 +911,7 @@ class AgyStore:
         for name in ("GEMINI.md", "AGENTS.md"):
             add("gemini/" + name, self.root.parent / name, "全局配置", deletable=False,
                 display_name="~/.gemini/" + name)
-        add("cli/settings.json", self.root / "settings.json", "全局配置", deletable=False)
+        add("cli/settings.json", self.root / "settings.json", "全局配置", deletable=False, creatable=True)
 
         if self.config_dir.is_dir():
             for name in ("config.json", "mcp_config.json", "hooks.json", "plugins.json", "skills.json"):
@@ -1001,3 +1003,64 @@ class AgyStore:
             raise StoreError("该文件不可删除")
         with self._lock:
             self._to_trash("file", rel, {}, [path])
+
+    # ------------------------------------------------------------------ quick settings
+
+    def get_settings(self):
+        path = self.root / "settings.json"
+        data, exists, err = load_json_object(path)
+        cfg = data if isinstance(data, dict) else {}
+
+        tp = cfg.get("toolPermission")
+        bypass_explicit = isinstance(tp, str) and bool(tp)
+        bypass_enabled = tp == "always-proceed"
+
+        return {
+            "settings_path": "cli/settings.json",
+            "exists": exists,
+            "error": err,
+            "options": [
+                {
+                    "key": "bypass_permissions",
+                    "label": "Bypass 权限模式",
+                    "description": "在 settings.json 中设置 toolPermission = \"always-proceed\"，自动批准工具与命令执行（显式 deny 规则仍生效；仅建议在受信任或隔离环境开启）",
+                    "supported": True,
+                    "danger": True,
+                    "config_key": "toolPermission",
+                    "enabled": bypass_enabled,
+                    "explicit": bypass_explicit,
+                    "current_value": tp if bypass_explicit else "request-review",
+                },
+                {
+                    "key": "auto_memory",
+                    "label": "自动记忆",
+                    "description": "AGY CLI 暂无原生自动记忆配置开关；跨会话持久化规则请编辑 GEMINI.md / Rules 或在 CLI 中使用 /learn",
+                    "supported": False,
+                    "danger": False,
+                    "config_key": None,
+                    "enabled": False,
+                    "explicit": False,
+                    "current_value": None,
+                },
+            ],
+        }
+
+    def update_setting(self, key, enabled):
+        if not isinstance(enabled, bool):
+            raise StoreError("enabled 必须是布尔值")
+        if key == "auto_memory":
+            raise StoreError("AGY CLI 暂不支持原生自动记忆配置开关")
+        if key != "bypass_permissions":
+            raise StoreError("未知的配置项: %s" % key)
+        path = self.root / "settings.json"
+        with self._lock:
+            data, _exists, err = load_json_object(path)
+            if err:
+                raise StoreError("无法修改 settings.json：%s" % err)
+            if enabled:
+                data["toolPermission"] = "always-proceed"
+            else:
+                if data.get("toolPermission") == "always-proceed":
+                    data.pop("toolPermission", None)
+            write_json_object(path, data)
+        return self.get_settings()
